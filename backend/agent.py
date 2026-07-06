@@ -104,12 +104,7 @@ def _run_tool(name: str, tool_input: dict):
 # ---------- Public interface ----------
 
 def run_agent(user_message: str, history: list[dict] | None = None) -> str:
-    """
-    Run the agent and return its final text response.
-
-    history: optional list of prior {"role": "user"|"assistant", "content": ...} turns.
-             Pass this to give the agent memory of earlier messages in the session.
-    """
+    """Run the agent and return the complete final text response."""
     messages = list(history or [])
     messages.append({"role": "user", "content": user_message})
 
@@ -140,3 +135,77 @@ def run_agent(user_message: str, history: list[dict] | None = None) -> str:
         if response.stop_reason == "tool_use":
             messages.append({"role": "assistant", "content": response.content})
             messages.append({"role": "user", "content": tool_results})
+
+
+def stream_agent(user_message: str, history: list[dict] | None = None):
+    """
+    Generator that yields text chunks of the final response.
+
+    Tool-call turns run synchronously — we need the full message to know
+    which tool to invoke. Only the final text turn is truly streamed.
+    """
+    messages = list(history or [])
+    messages.append({"role": "user", "content": user_message})
+
+    # Run tool-call turns non-streaming until we're ready for the final response.
+    while True:
+        response = client.messages.create(
+            model=MODEL,
+            max_tokens=1024,
+            system=SYSTEM,
+            tools=TOOLS,
+            messages=messages,
+        )
+
+        if response.stop_reason == "end_turn":
+            # No tools were involved — yield the whole text as one chunk.
+            text = next((b.text for b in response.content if b.type == "text"), "")
+            if text:
+                yield text
+            return
+
+        if response.stop_reason == "tool_use":
+            tool_results = []
+            for block in response.content:
+                if block.type == "tool_use":
+                    result = _run_tool(block.name, block.input)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": json.dumps(result),
+                    })
+            messages.append({"role": "assistant", "content": response.content})
+            messages.append({"role": "user", "content": tool_results})
+
+            # Stream the response to these tool results.
+            # If Claude asks for more tools inside the stream, handle them too.
+            yield from _stream_response(messages)
+            return
+
+
+def _stream_response(messages: list[dict]):
+    """Stream one LLM turn, recursing if it triggers more tool calls."""
+    with client.messages.stream(
+        model=MODEL,
+        max_tokens=1024,
+        system=SYSTEM,
+        tools=TOOLS,
+        messages=messages,
+    ) as stream:
+        for chunk in stream.text_stream:
+            yield chunk
+
+        final = stream.get_final_message()
+        if final.stop_reason == "tool_use":
+            tool_results = []
+            for block in final.content:
+                if block.type == "tool_use":
+                    result = _run_tool(block.name, block.input)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": json.dumps(result),
+                    })
+            messages.append({"role": "assistant", "content": final.content})
+            messages.append({"role": "user", "content": tool_results})
+            yield from _stream_response(messages)

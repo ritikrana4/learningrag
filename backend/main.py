@@ -1,9 +1,11 @@
+import json
 import logging
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import anthropic
 
-from backend.agent import run_agent
+from backend.agent import run_agent, stream_agent
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -51,3 +53,23 @@ def chat(req: ChatRequest) -> ChatResponse:
 
     logger.info("chat response: %r", answer)
     return ChatResponse(response=answer)
+
+
+@app.post("/chat/stream")
+def chat_stream(req: ChatRequest) -> StreamingResponse:
+    if not req.message.strip():
+        raise HTTPException(status_code=400, detail="message must not be empty")
+
+    logger.info("stream request: %r", req.message)
+
+    def ndjson_stream():
+        try:
+            for chunk in stream_agent(req.message):
+                yield json.dumps({"chunk": chunk}) + "\n"
+        except anthropic.APIStatusError as e:
+            yield json.dumps({"error": f"LLM error: {e.message}"}) + "\n"
+        except Exception as e:
+            logger.error("stream error: %s", e)
+            yield json.dumps({"error": str(e)}) + "\n"
+
+    return StreamingResponse(ndjson_stream(), media_type="application/x-ndjson")
